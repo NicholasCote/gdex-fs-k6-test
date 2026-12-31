@@ -1,0 +1,10 @@
+/files/256M.bin
+/files/256M.bin
+/files/512M.bin
+/files/512M.bin
+/files/1G.bin
+/files/1G.bin
+/files/1G.bin
+/files/2G.bin
+/files/2G.bin
+/files/5G.bin

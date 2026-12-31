@@ -1,0 +1,36 @@
+apiVersion: k6.io/v1alpha1
+kind: TestRun
+metadata:
+  name: k6-nwc1-to-mlc1-loxi-traefik
+  namespace: ncote
+spec:
+  parallelism: 4
+  script:
+    configMap:
+      name: gdex-fs-test
+      file: gdex-fs.js
+  runner:
+    env:
+      - name: STEPS
+        value: "4,8,16,32,64"
+      - name: HOLD
+        value: "5m"
+      - name: BASE_URL
+        value: "https://k6-test.k8s.ucar.edu"
+      - name: FILE_LIST
+        value: "./sparse-files.txt"
+      - name: TARGET_IP
+        value: "128.117.41.130"
+    resources:
+      requests:
+        cpu: "2"
+        memory: 1Gi
+    affinity:
+      podAntiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  k6_cr: k6-nwc1-to-mlc1-loxi-traefik

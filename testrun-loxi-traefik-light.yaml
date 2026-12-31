@@ -1,0 +1,32 @@
+apiVersion: k6.io/v1alpha1
+kind: TestRun
+metadata:
+  name: gdex-fs-loxi-traefik-light
+  namespace: rda
+spec:
+  parallelism: 4
+  script:
+    configMap:
+      name: gdex-fs-test
+      file: gdex-fs.js
+  runner:
+    env:
+      - name: STEPS
+        value: "1,2,4"
+      - name: HOLD
+        value: "10m"
+      - name: BASE_URL
+        value: "https://gdex-fs.k8s.ucar.edu"
+    resources:
+      requests:
+        cpu: "2"
+        memory: 1Gi
+    affinity:
+      podAntiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  k6_cr: gdex-fs-loxi-traefik-light

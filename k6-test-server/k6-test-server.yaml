@@ -1,0 +1,216 @@
+# Synthetic large-file server for LoxiLB testing on mlc1.
+# Serves sparse files (zeros, no disk used) through traefik-external (VIP 128.117.41.130),
+# Drive it with k6 from nwc1 (testrun-nwc1-to-mlc1-loxi-traefik.yaml): k6 on mlc1 itself never
+# reaches LoxiLB, because mlc1 Cilium routes in-cluster traffic for the VIP straight to Traefik.
+#
+#   kubectl --context mlc1 apply -f k6-test-server/k6-test-server.yaml
+#   kubectl --context mlc1 -n ncote delete -f k6-test-server/k6-test-server.yaml   # cleanup
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: k6-test-server
+  namespace: ncote
+  labels:
+    app: k6-test-server
+data:
+  nginx.conf: |
+    worker_processes 4;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+    events { worker_connections 4096; }
+    http {
+      default_type application/octet-stream;
+      server_tokens off;
+      client_body_temp_path /tmp/client_temp;
+      proxy_temp_path       /tmp/proxy_temp;
+      fastcgi_temp_path     /tmp/fastcgi_temp;
+      uwsgi_temp_path       /tmp/uwsgi_temp;
+      scgi_temp_path        /tmp/scgi_temp;
+
+      # Same fields as gdex-fs, so the same log queries work.
+      log_format json escape=json '{'
+        '"time":"$time_iso8601",'
+        '"remote_addr":"$remote_addr",'
+        '"x_forwarded_for":"$http_x_forwarded_for",'
+        '"uri":"$uri",'
+        '"status":$status,'
+        '"bytes_sent":$body_bytes_sent,'
+        '"request_time":$request_time,'
+        '"completion":"$request_completion",'
+        '"user_agent":"$http_user_agent"'
+      '}';
+      access_log /dev/stdout json;
+
+      sendfile on;
+      sendfile_max_chunk 2m;
+      tcp_nopush on;
+      tcp_nodelay on;
+      send_timeout 120s;
+      keepalive_timeout 65s;
+      reset_timedout_connection on;
+
+      server {
+        listen 8080;
+        root /data;
+        location = /healthz { access_log off; default_type text/plain; return 200 "ok\n"; }
+        location = /robots.txt { default_type text/plain; return 200 "User-agent: *\nDisallow: /\n"; }
+        location /files/ { limit_except GET { deny all; } }
+        location / { return 404; }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k6-test-server
+  namespace: ncote
+  labels:
+    app: k6-test-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: k6-test-server
+  template:
+    metadata:
+      labels:
+        app: k6-test-server
+      annotations:
+        # Bump to restart pods after editing the ConfigMap.
+        config-version: "1"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: k6-test-server
+      initContainers:
+        # Sparse files: full apparent size, zero blocks on disk.
+        - name: make-files
+          image: docker.io/library/busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              mkdir -p /data/files
+              for s in 256M 512M 1G 2G 5G; do truncate -s "$s" "/data/files/$s.bin"; done
+              ls -ls /data/files
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: nginx
+          image: docker.io/nginxinc/nginx-unprivileged:1.29-alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 512Mi
+            limits:
+              # Zero pages read from the sparse files sit in page cache and count here;
+              # the kernel reclaims them under pressure.
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: data
+              mountPath: /data
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: k6-test-server
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi   # sparse files use almost nothing
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: k6-test-server
+  namespace: ncote
+  labels:
+    app: k6-test-server
+spec:
+  selector:
+    app: k6-test-server
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: k6-test-server
+  namespace: ncote
+  labels:
+    app: k6-test-server
+  annotations:
+    cert-manager.io/cluster-issuer: incommon
+spec:
+  ingressClassName: traefik-external
+  tls:
+    - hosts:
+        - k6-test.k8s.ucar.edu
+      secretName: incommon-cert-k6-test
+  rules:
+    - host: k6-test.k8s.ucar.edu
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: k6-test-server
+                port:
+                  number: 8080
